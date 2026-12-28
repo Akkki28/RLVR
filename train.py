@@ -1,85 +1,97 @@
-"""GRPO-style RLVR: sample a group of episodes, score with the verifier, update."""
+"""PPO-style update without a critic: the baseline is the group's mean return
+at the same timestep. One LoRA adapter is shared by all games."""
 import json
 import os
 import random
 
+import numpy as np
 import torch
 
-from rollout import run_episode
+from rollout import play
 
 
-def discounted_return(episode, gamma):
-    return sum(s["reward"] * gamma ** t for t, s in enumerate(episode["steps"]))
+def add_advantages(trajectories, cfg):
+    returns = []
+    for traj in trajectories:
+        g, out = 0.0, []
+        for s in reversed(traj):
+            if s["life_lost"]:
+                g = 0.0
+            r = float(np.sign(s["reward"])) - cfg.life_penalty * s["life_lost"]
+            g = r + cfg.gamma * g
+            out.append(g)
+        returns.append(out[::-1])
 
-
-def update(policy, cfg, optimizer, episodes, advantages):
-    params = [p for p in policy.model.parameters() if p.requires_grad]
+    table = np.full((len(returns), max(map(len, returns))), np.nan)
+    for i, r in enumerate(returns):
+        table[i, : len(r)] = r
+    baseline = np.nanmean(table, axis=0)
+    std = np.nanstd(table - baseline)
+    if std < 1e-6:
+        return []
     samples = []
+    for traj, r in zip(trajectories, returns):
+        for t, (s, g) in enumerate(zip(traj, r)):
+            samples.append(dict(s, adv=float((g - baseline[t]) / std)))
+    return samples
+
+
+def update(policy, cfg, optimizer, name, actions, samples):
+    params = [p for p in policy.model.parameters() if p.requires_grad]
+    samples = random.sample(samples, min(len(samples), cfg.update_samples))
+    chunks = [samples[i:i + cfg.micro_batch] for i in range(0, len(samples), cfg.micro_batch)]
+
     policy.model.eval()
-    for ep, adv in zip(episodes, advantages):
-        for s in ep["steps"]:
-            # Each episode gets equal total weight, whatever its length.
-            samples.append(dict(s, adv=adv, weight=1.0 / len(ep["steps"])))
-    with torch.no_grad():
-        for s in samples:
-            idx = s["completion"].unsqueeze(1)
-            old = policy.log_probs(s["inputs"], s["completion"])
-            s["old"] = old.gather(1, idx.to(old.device)).squeeze(1).cpu()
-            s["ref"] = policy.log_probs(s["inputs"], s["completion"], reference=True).cpu()
+    with torch.no_grad():  # old and reference log-probs, before any weight change
+        for c in chunks:
+            obs = [s["obs"] for s in c]
+            old = policy.log_probs(name, actions, obs).cpu()
+            ref = policy.log_probs(name, actions, obs, reference=True).cpu()
+            for s, o, r in zip(c, old, ref):
+                s["old"], s["ref"] = o, r
 
-    policy.model.train()  # enables gradient checkpointing (LoRA dropout is 0)
-    losses, kls = [], []
-    for _ in range(cfg.update_epochs):
-        random.shuffle(samples)
-        for start in range(0, len(samples), cfg.minibatch_steps):
-            batch = samples[start:start + cfg.minibatch_steps]
-            norm = sum(s["weight"] for s in batch)
-            optimizer.zero_grad()
-            for s in batch:
-                logp_all = policy.log_probs(s["inputs"], s["completion"])
-                device = logp_all.device
-                idx = s["completion"].unsqueeze(1).to(device)
-                logp = logp_all.gather(1, idx).squeeze(1)
-                ratio = torch.exp(logp - s["old"].to(device))
-                clipped = ratio.clamp(1 - cfg.clip_eps, 1 + cfg.clip_eps)
-                pg = -torch.min(ratio * s["adv"], clipped * s["adv"]).mean()
-                kl = (logp_all.exp() * (logp_all - s["ref"].to(device))).sum(-1).mean()
-                ((pg + cfg.kl_beta * kl) * s["weight"] / norm).backward()
-                losses.append(pg.item())
-                kls.append(kl.item())
-            torch.nn.utils.clip_grad_norm_(params, cfg.max_grad_norm)
-            optimizer.step()
+    policy.model.train()  # turns on gradient checkpointing
+    kls = []
+    for start in range(0, len(chunks), cfg.accumulate):
+        group = chunks[start:start + cfg.accumulate]
+        n = sum(len(c) for c in group)
+        optimizer.zero_grad()
+        for c in group:
+            logp = policy.log_probs(name, actions, [s["obs"] for s in c])
+            dev = logp.device
+            a = torch.tensor([s["action"] for s in c], device=dev).unsqueeze(1)
+            adv = torch.tensor([s["adv"] for s in c], device=dev)
+            old = torch.stack([s["old"] for s in c]).to(dev)
+            ref = torch.stack([s["ref"] for s in c]).to(dev)
+            ratio = torch.exp((logp.gather(1, a) - old.gather(1, a)).squeeze(1))
+            pg = -torch.min(ratio * adv, ratio.clamp(1 - cfg.clip_eps, 1 + cfg.clip_eps) * adv)
+            kl = (logp.exp() * (logp - ref)).sum(1)
+            entropy = -(logp.exp() * logp).sum(1)
+            ((pg + cfg.kl_beta * kl - cfg.entropy_beta * entropy).sum() / n).backward()
+            kls.extend(kl.detach().tolist())
+        torch.nn.utils.clip_grad_norm_(params, cfg.max_grad_norm)
+        optimizer.step()
     policy.model.eval()
-    return sum(losses) / len(losses), sum(kls) / len(kls)
+    return sum(kls) / len(kls)
 
 
-def train(env, policy, cfg):
+def train(policy, cfg, games):
     optimizer = torch.optim.AdamW(
         [p for p in policy.model.parameters() if p.requires_grad], lr=cfg.lr)
-    radius = cfg.start_radius if cfg.curriculum else None
     os.makedirs(cfg.out_dir, exist_ok=True)
-    log_path = os.path.join(cfg.out_dir, "train_log.jsonl")
-    open(log_path, "w").close()
+    log = os.path.join(cfg.out_dir, "train_log.jsonl")
+    open(log, "w").close()
 
     for it in range(cfg.iterations):
-        policy.model.eval()
+        name = games[it % len(games)]
         first = cfg.train_seed + it * cfg.episodes_per_iter
-        episodes = [run_episode(env, policy, cfg, first + i, radius)
-                    for i in range(cfg.episodes_per_iter)]
-        returns = torch.tensor([discounted_return(e, cfg.gamma) for e in episodes])
-        success = sum(e["success"] for e in episodes) / len(episodes)
-        row = dict(iter=it, success=success, mean_return=returns.mean().item(), radius=radius)
-
-        if returns.std() > 1e-6:
-            adv = ((returns - returns.mean()) / (returns.std() + 1e-6)).tolist()
-            row["loss"], row["kl"] = update(policy, cfg, optimizer, episodes, adv)
-        else:
-            row["note"] = "all returns equal, no learning signal, update skipped"
-
+        batch = play(policy, cfg, name, [first + i for i in range(cfg.episodes_per_iter)],
+                     keep_steps=True)
+        row = dict(iter=it, game=name, score=float(np.mean(batch["scores"])))
+        samples = add_advantages(batch["trajectories"], cfg)
+        if samples:
+            row["kl"] = update(policy, cfg, optimizer, name, batch["actions"], samples)
         print(row)
-        with open(log_path, "a") as f:
+        with open(log, "a") as f:
             f.write(json.dumps(row) + "\n")
         policy.model.save_pretrained(os.path.join(cfg.out_dir, "lora"))
-
-        if radius is not None and success >= cfg.promote_at:
-            radius = min(radius + cfg.radius_step, cfg.max_radius)

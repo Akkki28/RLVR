@@ -1,36 +1,47 @@
-"""Run one episode: observe -> VLM -> intercept action -> AI2-THOR -> reward."""
-import os
-
+"""Play several episodes in parallel so the VLM can act on a batch."""
 import torch
 
-from actions import parse_action
+from envs import AtariGame
 
 
-def run_episode(env, policy, cfg, seed, radius=None, frame_dir=None):
-    torch.manual_seed(seed)
-    obs = env.reset(seed, radius)
-    history, steps, total, done = [], [], 0.0, False
-    info = dict(success=False, seen=env.seen)
-    while not done:
-        if frame_dir:
-            os.makedirs(frame_dir, exist_ok=True)
-            obs.save(os.path.join(frame_dir, f"{env.steps:02d}.png"))
-        inputs = policy.build_inputs(obs, history, env.holding(), env.steps)
-        completion, text = policy.act(inputs)
-        action, arg = parse_action(text)
-        obs, reward, done, info = env.step(action, arg)
-        label = f"{action or 'INVALID'} {arg or ''}".strip()
-        history.append(f"{label} -> {info['message']}")
-        steps.append(dict(inputs=inputs, completion=completion, text=text,
-                          action=label, reward=reward, message=info["message"]))
-        total += reward
-    if frame_dir:
-        obs.save(os.path.join(frame_dir, f"{env.steps:02d}_final.png"))
-    return dict(seed=seed, steps=steps, success=info["success"], seen=info["seen"],
-                total_reward=total)
+def play(policy, cfg, name, seeds, keep_steps=False):
+    games = [AtariGame(name, cfg) for _ in seeds]
+    for g, seed in zip(games, seeds):
+        g.reset(seed)
+    rng = torch.Generator().manual_seed(seeds[0])
+    trajectories = [[] for _ in games]
+    counts = [0] * len(games[0].actions)
+    policy.model.eval()
+
+    while any(not g.done for g in games):
+        live = [i for i, g in enumerate(games) if not g.done]
+        obs = [games[i].observe() for i in live]
+        with torch.no_grad():
+            probs = policy.log_probs(name, games[0].actions, obs).exp().cpu()
+        choices = torch.multinomial(probs, 1, generator=rng).squeeze(1).tolist()
+        for i, o, a in zip(live, obs, choices):
+            reward, life_lost = games[i].step(a)
+            counts[a] += 1
+            if keep_steps:
+                trajectories[i].append(dict(obs=o, action=a, reward=reward, life_lost=life_lost))
+
+    result = dict(
+        scores=[g.score for g in games], lengths=[g.steps for g in games],
+        action_share={a: c / sum(counts) for a, c in zip(games[0].actions, counts)},
+        actions=games[0].actions, trajectories=trajectories)
+    for g in games:
+        g.close()
+    return result
 
 
-def to_log(episode):
-    """JSON-serialisable version (drops tensors)."""
-    keep = ("action", "text", "reward", "message")
-    return {**episode, "steps": [{k: s[k] for k in keep} for s in episode["steps"]]}
+def play_random(cfg, name, seeds):
+    scores = []
+    game = AtariGame(name, cfg)
+    for seed in seeds:
+        game.reset(seed)
+        game.env.action_space.seed(seed)
+        while not game.done:
+            game.step(int(game.env.action_space.sample()))
+        scores.append(game.score)
+    game.close()
+    return scores

@@ -1,27 +1,20 @@
-# RLVR on Qwen3-VL-2B: pick up the bread (AI2-THOR FloorPlan1)
+# Qwen3-VL-2B on 5 Atari games: before vs after RL
 
-    bash setup_headless.sh             # system Vulkan libraries (Ubuntu/Debian)
     pip install -r requirements.txt
-    python env.py                      # 1. simulator check, no VLM
-    python main.py --iterations 2 --episodes_per_iter 2 --eval_trials 2 --out_dir smoke
-    python main.py                     # full run
+    python main.py --iterations 5 --episodes_per_iter 2 --eval_episodes 2 --max_steps 20 --out_dir smoke
+    python main.py
 
-Files: `config.py` settings, `actions.py` action list and parser, `env.py` simulator and
-rewards, `policy.py` model, `rollout.py` episode loop, `train.py` GRPO, `evaluate.py`, `main.py`.
+No Xvfb or display is needed.
 
-Outputs in `runs/`: `comparison.json`, `eval_before.json`, `eval_after.json`,
-`train_log.jsonl`, `frames/`, `lora/`.
+Games: Breakout, Pong, SpaceInvaders, DemonAttack, Assault (`--games Pong` runs a subset).
 
-Design choices
-- Success = bread in the agent's inventory, read from metadata.
-- Shaping (distance, first sighting, step and failure penalties) also uses metadata.
-  `--sparse` turns it off.
-- The model names an object type; the env maps it to the nearest visible instance.
-- Teleport and forceAction are not available to the model. Push/Pull are left out.
-- Training starts near the bread and widens (curriculum). Evaluation starts anywhere.
+Outputs in `runs/`: `comparison.csv`, `comparison.png`, `eval_*.json` (scores, lengths,
+action shares), `train_log.jsonl`, `lora/`.
 
-Headless
-- Default: CloudRendering. Needs Linux, an NVIDIA GPU with its driver, and Vulkan. No X server.
-- In Docker, start with `--gpus all -e NVIDIA_DRIVER_CAPABILITIES=all` so graphics libraries are exposed.
-- Fallback if Vulkan cannot work: `sudo apt-get install -y xvfb`, then
-  `xvfb-run -a -s "-screen 0 1024x768x24" python main.py --display` (may be much slower).
+Notes
+- Episodes are capped at 200 decisions (1200 emulator frames), so scores are capped scores
+  and are not comparable with published Atari results.
+- The model picks one letter per action; only valid letters are considered.
+- Training reward is the sign of the game reward, minus a penalty for losing a life.
+  Evaluation reports the raw game score.
+- Breakout's FIRE (serve) is pressed automatically.

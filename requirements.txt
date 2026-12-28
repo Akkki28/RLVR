@@ -3,6 +3,8 @@ torchvision
 transformers>=4.57
 accelerate
 peft
-ai2thor>=5.0
+gymnasium>=1.0
+ale-py>=0.10
 pillow
-qwen-vl-utils
+numpy
+matplotlib
