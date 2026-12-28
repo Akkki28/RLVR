@@ -52,5 +52,6 @@ class Config:
     eval_seed: int = 1000
     train_seed: int = 0
 
-    headless: bool = False         # True -> CloudRendering (Linux server, no display)
+    headless: bool = True          # CloudRendering: Linux + GPU + Vulkan, no X server
+    render_gpu: int = 0            # GPU used by the simulator
     out_dir: str = "runs"

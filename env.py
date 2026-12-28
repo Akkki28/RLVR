@@ -21,6 +21,7 @@ class ThorPickupEnv:
         if cfg.headless:
             from ai2thor.platform import CloudRendering
             kwargs["platform"] = CloudRendering
+            kwargs["gpu_device"] = cfg.render_gpu
         self.controller = Controller(**kwargs)
 
     # ---------- metadata helpers ----------

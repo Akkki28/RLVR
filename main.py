@@ -15,11 +15,13 @@ def main():
     p = argparse.ArgumentParser()
     for name in ("iterations", "episodes_per_iter", "max_steps", "eval_trials"):
         p.add_argument(f"--{name}", type=int, default=getattr(cfg, name))
-    p.add_argument("--headless", action="store_true")
+    p.add_argument("--display", action="store_true", help="use an X display instead of headless")
+    p.add_argument("--render_gpu", type=int, default=cfg.render_gpu)
     p.add_argument("--sparse", action="store_true", help="success reward only")
     p.add_argument("--out_dir", default=cfg.out_dir)
     args = vars(p.parse_args())
     cfg.shaping = not args.pop("sparse")
+    cfg.headless = not args.pop("display")
     for key, value in args.items():
         setattr(cfg, key, value)
 
