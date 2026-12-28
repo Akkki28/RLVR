@@ -1,0 +1,8 @@
+torch
+torchvision
+transformers>=4.57
+accelerate
+peft
+ai2thor>=5.0
+pillow
+qwen-vl-utils
