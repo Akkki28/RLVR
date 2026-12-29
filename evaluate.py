@@ -7,20 +7,28 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
+from report import pct, stats
 from rollout import play, play_random
 
 
-def evaluate(policy, cfg, games, tag):
+def evaluate(policy, cfg, games, tag, baseline=None):
     """tag='random' needs no policy. All tags use the same seeds."""
     seeds = [cfg.eval_seed + i for i in range(cfg.eval_episodes)]
+    base_name = {"before": "random", "after": "pre-training"}.get(tag)
     results = {}
-    for name in games:
+    print(f"\n===== EVALUATION: {tag} =====")
+    for k, name in enumerate(games):
+        print(f"\n[{tag}] {name} ({k + 1}/{len(games)})")
         if tag == "random":
-            results[name] = dict(scores=play_random(cfg, name, seeds))
+            results[name] = play_random(cfg, name, seeds)
         else:
-            r = play(policy, cfg, name, seeds)
-            results[name] = {k: r[k] for k in ("scores", "lengths", "action_share")}
-        print(f"[{tag}] {name}: mean score {np.mean(results[name]['scores']):.1f}")
+            r = play(policy, cfg, name, seeds, desc=f"{tag} {name}", print_runs=True)
+            results[name] = {x: r[x] for x in ("scores", "lengths", "action_share")}
+        st = stats(results[name])
+        line = f"[{tag}] {name} MEAN {st['mean']:.2f} (std {st['std']:.2f})"
+        if baseline:
+            line += f" | vs {base_name}: {pct(st['mean'], stats(baseline[name])['mean'])}"
+        print(line)
     os.makedirs(cfg.out_dir, exist_ok=True)
     with open(os.path.join(cfg.out_dir, f"eval_{tag}.json"), "w") as f:
         json.dump(results, f, indent=2)
@@ -36,17 +44,44 @@ def diff_ci(before, after, n=10000):
 
 
 def compare(cfg, games, random_, before, after):
-    rows = []
+    print("\n" + "=" * 72 + "\nFULL STATISTICS\n" + "=" * 72)
+    rows, verdicts = [], []
     for g in games:
-        r, b, a = (np.array(x[g]["scores"]) for x in (random_, before, after))
-        lo, hi = diff_ci(b, a)
-        rows.append(dict(game=g, random=r.mean(), before=b.mean(), after=a.mean(),
-                         change=a.mean() - b.mean(), ci_low=lo, ci_high=hi))
+        print(f"\n{g}")
+        print(f"  {'phase':8s}{'n':>4s}{'mean':>9s}{'std':>9s}{'median':>9s}"
+              f"{'min':>8s}{'max':>8s}{'steps':>8s}")
+        st = {}
+        for phase, res in (("random", random_), ("before", before), ("after", after)):
+            x = st[phase] = stats(res[g])
+            print(f"  {phase:8s}{x['n']:4d}{x['mean']:9.2f}{x['std']:9.2f}{x['median']:9.2f}"
+                  f"{x['min']:8.1f}{x['max']:8.1f}{x['length']:8.1f}")
+        r, b, a = st["random"]["mean"], st["before"]["mean"], st["after"]["mean"]
+        lo, hi = diff_ci(np.array(before[g]["scores"]), np.array(after[g]["scores"]))
+        verdict = "improved" if lo > 0 else "degraded" if hi < 0 else "inconclusive"
+        verdicts.append(verdict)
+        print(f"  after vs before: {a - b:+.2f} points, {pct(a, b)}")
+        print(f"  95% CI of change: [{lo:.2f}, {hi:.2f}] -> {verdict}")
+        print(f"  before vs random: {pct(b, r)} | after vs random: {pct(a, r)}")
+        for phase, res in (("before", before), ("after", after)):
+            shares = "  ".join(f"{k} {v:.0%}" for k, v in res[g]["action_share"].items())
+            print(f"  actions {phase:6s}: {shares}")
+        row = dict(game=g, change=a - b, change_pct=pct(a, b), ci_low=lo, ci_high=hi,
+                   verdict=verdict)
+        for phase, x in st.items():
+            row.update({f"{phase}_{k}": v for k, v in x.items()})
+        rows.append(dict(row, random=r, before=b, after=a))
 
-    print(f"\n{'game':15s}{'random':>9s}{'before':>9s}{'after':>9s}{'change':>9s}   95% CI")
+    print("\nSUMMARY")
+    print(f"  {'game':15s}{'random':>9s}{'before':>9s}{'after':>9s}  change")
     for x in rows:
-        print(f"{x['game']:15s}{x['random']:9.1f}{x['before']:9.1f}{x['after']:9.1f}"
-              f"{x['change']:+9.1f}   [{x['ci_low']:.1f}, {x['ci_high']:.1f}]")
+        print(f"  {x['game']:15s}{x['random']:9.1f}{x['before']:9.1f}{x['after']:9.1f}"
+              f"  {x['change_pct']}, {x['verdict']}")
+    pcts = [100 * x["change"] / abs(x["before"]) for x in rows if abs(x["before"]) > 1e-9]
+    if pcts:
+        print(f"  median % change across {len(pcts)} games: {np.median(pcts):+.1f}%")
+    for v in ("improved", "degraded", "inconclusive"):
+        print(f"  {v}: {verdicts.count(v)}/{len(games)}")
+
     with open(os.path.join(cfg.out_dir, "comparison.csv"), "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=rows[0].keys())
         w.writeheader()

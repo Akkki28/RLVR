@@ -8,3 +8,4 @@ ale-py>=0.10
 pillow
 numpy
 matplotlib
+tqdm

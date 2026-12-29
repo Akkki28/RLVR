@@ -22,9 +22,9 @@ def main():
 
     random_ = evaluate(None, cfg, games, "random")
     policy = VLMPolicy(cfg)
-    before = evaluate(policy, cfg, games, "before")  # LoRA is still a no-op
-    train(policy, cfg, games)
-    after = evaluate(policy, cfg, games, "after")
+    before = evaluate(policy, cfg, games, "before", baseline=random_)  # LoRA is a no-op
+    train(policy, cfg, games, before)
+    after = evaluate(policy, cfg, games, "after", baseline=before)
     compare(cfg, games, random_, before, after)
 
 

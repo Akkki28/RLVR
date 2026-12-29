@@ -6,7 +6,9 @@ import random
 
 import numpy as np
 import torch
+from tqdm.auto import tqdm
 
+from report import pct
 from rollout import play
 
 
@@ -43,7 +45,7 @@ def update(policy, cfg, optimizer, name, actions, samples):
 
     policy.model.eval()
     with torch.no_grad():  # old and reference log-probs, before any weight change
-        for c in chunks:
+        for c in tqdm(chunks, desc="  scoring", leave=False, dynamic_ncols=True):
             obs = [s["obs"] for s in c]
             old = policy.log_probs(name, actions, obs).cpu()
             ref = policy.log_probs(name, actions, obs, reference=True).cpu()
@@ -52,7 +54,8 @@ def update(policy, cfg, optimizer, name, actions, samples):
 
     policy.model.train()  # turns on gradient checkpointing
     kls = []
-    for start in range(0, len(chunks), cfg.accumulate):
+    for start in tqdm(range(0, len(chunks), cfg.accumulate), desc="  updating",
+                      leave=False, dynamic_ncols=True):
         group = chunks[start:start + cfg.accumulate]
         n = sum(len(c) for c in group)
         optimizer.zero_grad()
@@ -75,23 +78,39 @@ def update(policy, cfg, optimizer, name, actions, samples):
     return sum(kls) / len(kls)
 
 
-def train(policy, cfg, games):
+def train(policy, cfg, games, before):
     optimizer = torch.optim.AdamW(
         [p for p in policy.model.parameters() if p.requires_grad], lr=cfg.lr)
     os.makedirs(cfg.out_dir, exist_ok=True)
     log = os.path.join(cfg.out_dir, "train_log.jsonl")
     open(log, "w").close()
+    history = {g: [] for g in games}
 
-    for it in range(cfg.iterations):
+    bar = tqdm(range(cfg.iterations), desc="TRAINING", unit="iter", dynamic_ncols=True)
+    for it in bar:
         name = games[it % len(games)]
         first = cfg.train_seed + it * cfg.episodes_per_iter
         batch = play(policy, cfg, name, [first + i for i in range(cfg.episodes_per_iter)],
-                     keep_steps=True)
-        row = dict(iter=it, game=name, score=float(np.mean(batch["scores"])))
+                     keep_steps=True, desc=f"  playing {name}")
+        score = float(np.mean(batch["scores"]))
+        history[name].append(score)
+        row = dict(iter=it, game=name, score=score)
         samples = add_advantages(batch["trajectories"], cfg)
         if samples:
             row["kl"] = update(policy, cfg, optimizer, name, batch["actions"], samples)
-        print(row)
+
+        base = float(np.mean(before[name]["scores"]))
+        kl = f"kl {row['kl']:.4f}" if "kl" in row else "no update (no signal)"
+        tqdm.write(f"iter {it + 1:3d}/{cfg.iterations} {name:14s} scores "
+                   f"{[int(x) for x in batch['scores']]} mean {score:.1f} "
+                   f"vs pre-training {pct(score, base)} | {kl}")
+        bar.set_postfix(game=name, score=f"{score:.1f}")
         with open(log, "a") as f:
             f.write(json.dumps(row) + "\n")
         policy.model.save_pretrained(os.path.join(cfg.out_dir, "lora"))
+
+    print("\nTraining scores per game (noisy: each game is seen only every few iterations)")
+    for name, h in history.items():
+        if h:
+            print(f"  {name:14s} iterations {len(h):3d}  first {h[0]:7.1f}  last {h[-1]:7.1f}  "
+                  f"mean {np.mean(h):7.1f}  best {max(h):7.1f}")
