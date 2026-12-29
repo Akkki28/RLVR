@@ -63,6 +63,8 @@ def compare(cfg, games, random_, before, after):
         print(f"  95% CI of change: [{lo:.2f}, {hi:.2f}] -> {verdict}")
         print(f"  before vs random: {pct(b, r)} | after vs random: {pct(a, r)}")
         for phase, res in (("before", before), ("after", after)):
+            if "action_share" not in res[g]:  # not stored in a saved score file
+                continue
             shares = "  ".join(f"{k} {v:.0%}" for k, v in res[g]["action_share"].items())
             print(f"  actions {phase:6s}: {shares}")
         row = dict(game=g, change=a - b, change_pct=pct(a, b), ci_low=lo, ci_high=hi,
